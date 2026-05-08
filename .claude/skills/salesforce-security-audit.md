@@ -1,124 +1,139 @@
 # Skill: salesforce-security-audit
 
-Run a comprehensive Salesforce org security audit and produce a self-contained HTML report.
+Run a comprehensive Salesforce org security audit across all categories and produce a self-contained HTML report. Orchestrates all sub-skills automatically.
 
 ## When to invoke
 
 Use this skill when the user wants to:
-- Audit a Salesforce org for security misconfigurations
-- Review Salesforce user permissions, profiles, or permission sets
-- Check sharing rules and org-wide defaults
-- Assess connected app OAuth settings
-- Audit field-level security for sensitive fields
-- Review login history and API access
-- Check password and session policy settings
-- Produce a Salesforce security report
+- Run a full Salesforce security audit
+- Generate a Salesforce security report
+- Check an org for misconfigurations across all security areas
+- Say "audit salesforce", "sf security audit", "salesforce security report"
 
-Trigger phrases: "audit salesforce", "sf security audit", "check salesforce permissions",
-"salesforce security report", "review sf org security".
+For a single category, use the corresponding sub-skill directly:
+- `sf-audit-user-permissions` — profiles, permission sets, stale accounts
+- `sf-audit-sharing` — OWD, sharing rules, guest access
+- `sf-audit-connected-apps` — OAuth scopes, IP restrictions, admin approval
+- `sf-audit-field-security` — sensitive field access across profiles
+- `sf-audit-api-login` — login history, MFA, API volume (live org only)
+- `sf-audit-password-session` — password policy, session timeout
+
+## Architecture
+
+The tool is a modular Python package (`sf_audit/`). Each audit category is an independent checker module in `sf_audit/checkers/`. The CLI auto-discovers all checkers — adding a new category requires only one new file.
+
+```
+sf_audit/
+  base.py              ← Finding dataclass + BaseChecker (shared SF CLI & XML helpers)
+  report.py            ← HTML report generator
+  cli.py               ← Auto-discovers checkers, runs them, writes report
+  checkers/
+    __init__.py        ← discover() — pkgutil-based auto-discovery
+    user_permissions.py
+    sharing.py
+    connected_apps.py
+    field_security.py
+    api_login.py
+    password_session.py
+
+sf_security_audit.py   ← Thin entry point (calls sf_audit.cli.main)
+```
 
 ## Inputs
 
-Collect from the user before running:
+| Input | Flag | Notes |
+|-------|------|-------|
+| Org alias | `--org` | SF CLI must be authenticated (`sf org login web`) |
+| Metadata dir | `--metadata-dir` | Path to retrieved metadata XML |
+| Output file | `--output` | Defaults to `audit-report.html` |
+| Categories | `--categories` | Comma-separated keys to run a subset |
 
-| Input | Flag | Required | Notes |
-|-------|------|----------|-------|
-| Org alias | `--org` | One of the two | SF CLI must be authenticated (`sf org login`) |
-| Metadata directory | `--metadata-dir` | One of the two | Path to retrieved metadata XML |
-| Output file | `--output` | No | Defaults to `audit-report.html` |
-
-Both `--org` and `--metadata-dir` can be provided together for maximum coverage:
-- `--org` provides live SOQL data (users, login history, permission set assignments, MFA)
-- `--metadata-dir` provides deep XML analysis (password policies, session settings, OAuth scopes)
+At least one of `--org` or `--metadata-dir` is required. Both together gives the best coverage.
 
 ## How to run
 
 ```bash
-# Live org audit
-python sf_security_audit.py --org <alias> --output audit-report.html
+# Full audit — live org
+python sf_security_audit.py --org my-sandbox
 
-# Metadata-only audit (from a prior retrieve)
-python sf_security_audit.py --metadata-dir ./force-app --output audit-report.html
+# Full audit — metadata only
+python sf_security_audit.py --metadata-dir ./force-app
 
-# Combined (best coverage)
-python sf_security_audit.py --org <alias> --metadata-dir ./force-app --output audit-report.html
+# Best coverage: live data + metadata XML
+python sf_security_audit.py --org my-sandbox --metadata-dir ./force-app
+
+# Specific categories only
+python sf_security_audit.py --org my-sandbox --categories user_permissions,api_login
+
+# List all available categories
+python sf_security_audit.py --list-categories
+
+# Run a single checker standalone (text or JSON output)
+python -m sf_audit.checkers.sharing --org my-sandbox --format json
 
 # Extract metadata first, then audit
 sf project retrieve start \
   --metadata Profile,PermissionSet,SharingRules,ConnectedApp,SecuritySettings \
-  --output-dir ./metadata --target-org <alias>
-python sf_security_audit.py --metadata-dir ./metadata --output audit-report.html
+  --output-dir ./metadata --target-org my-sandbox
+python sf_security_audit.py --metadata-dir ./metadata --output report.html
 ```
 
-## What is audited
+## Adding a new audit category
 
-### 1. User Permissions & Profiles
-- Profiles and custom permission sets with dangerous permissions
-  (ModifyAllData, ViewAllData, ManageUsers, ManageEncryptionKeys, AuthorApex, etc.)
-- Active users with no login in 90+ days (stale accounts)
-- Permission set assignments granting elevated access
+1. Create `sf_audit/checkers/<name>.py`:
+   ```python
+   from sf_audit.base import BaseChecker, Finding
 
-### 2. Sharing Rules & Org-Wide Defaults
-- Objects with Public Read/Write OWD (any user can edit any record)
-- Objects with Public Read OWD
-- External/guest sharing set to ReadWrite (critical)
-- Sharing rules that grant access to all internal users
+   class MyChecker(BaseChecker):
+       category_key   = "my_category"
+       category_name  = "My Category Name"
+       category_emoji = "&#128270;"
+       order          = 7  # controls report section order
 
-### 3. Connected Apps & OAuth
-- Apps not restricted to admin-approved users
-- OAuth scopes including Full or RefreshToken
-- Missing IP range restrictions on OAuth callbacks
-- Missing session-level policies
-
-### 4. Field-Level Security
-- Fields with sensitive names (SSN, password, salary, credit card, etc.)
-  readable by many profiles or permission sets
-
-### 5. API Access & Login History
-- Standard users with API access enabled
-- Failed login attempts (10+ per user = high severity)
-- Unusually high API call volumes
-- Users without MFA enforcement
-
-### 6. Password & Session Policies
-- Minimum password length < 10
-- Weak complexity requirements
-- Non-expiring passwords
-- Session timeout > 4 hours
-- Profiles without IP login restrictions
+       def run(self) -> list[Finding]:
+           if self.org_alias:
+               # use self._sf_query() for SOQL
+               pass
+           if self.metadata_dir:
+               # use self._metadata_files() + self._parse_xml() for XML
+               pass
+           return self.findings
+   ```
+2. Create `.claude/skills/sf-audit-<name>.md` (optional, for direct invocation).
+3. Done — `discover()` picks it up automatically. No changes to the orchestrator.
 
 ## Output
 
-A single `audit-report.html` file with:
-- Summary scorecard (Critical / High / Medium / Low / Info counts)
+A single `audit-report.html` with:
+- Severity scorecard (Critical / High / Medium / Low / Info)
 - Filter buttons by severity
-- Collapsible sections per category
-- Color-coded severity badges
-- Remediation guidance per finding
-- Print-friendly layout
+- Collapsible sections per audit category
+- Color-coded severity badges per finding
+- Remediation guidance on every finding
+- Print-friendly layout (no external dependencies)
 
 ## Severity definitions
 
 | Level | Meaning |
 |-------|---------|
-| Critical | Immediate risk — data exposure, encryption key compromise |
-| High | Significant risk — privilege escalation, broad data access |
+| Critical | Immediate risk — data exposure, encryption key access, guest R/W |
+| High | Significant risk — privilege escalation, broad data access, no MFA |
 | Medium | Moderate risk — policy weaknesses, overly broad access |
-| Low | Minor risk — informational, best-practice gaps |
-| Info | No risk — notes requiring manual verification |
-
-## Prerequisites
-
-- Python 3.9+
-- Salesforce CLI (`sf`) — only required for `--org` mode
-  Install: https://developer.salesforce.com/tools/salesforcecli
-- Authenticated org session: `sf org login web --alias <alias>`
+| Low | Minor risk — best-practice gaps, informational lists |
+| Info | No direct risk — items requiring manual verification |
 
 ## Workflow for this skill
 
-1. Ask the user: do they have an authenticated SF org alias, a local metadata directory, or both?
-2. If they have neither: guide them to authenticate with `sf org login web`.
+1. Ask: does the user have an authenticated org alias, a local metadata dir, or both?
+2. If neither: guide them — `sf org login web --alias <name>`
 3. Optionally offer to retrieve metadata first for deeper coverage.
-4. Run `python sf_security_audit.py` with the appropriate flags.
-5. Report the finding summary counts and the report file location.
-6. Highlight any Critical or High findings immediately.
+4. Run `python sf_security_audit.py` with appropriate flags.
+5. Report finding counts by severity and the report file path.
+6. Call out any Critical or High findings immediately.
+
+## Prerequisites
+
+- Python 3.9+ (stdlib only — no pip installs)
+- Salesforce CLI (`sf`) for `--org` mode:
+  Install: https://developer.salesforce.com/tools/salesforcecli
+  Auth: `sf org login web --alias <alias>`
