@@ -26,9 +26,14 @@ class CheckerMeta:
 
 
 def discover() -> list[CheckerMeta]:
-    """Return CheckerMeta for every BaseChecker subclass found in this package, sorted by order."""
+    """Return CheckerMeta for every BaseChecker subclass found in this package, sorted by order.
+
+    Deduplicates by category_key so re-exported classes (e.g. imports in __init__)
+    are never registered twice.
+    """
     package_dir = Path(__file__).parent
     metas: list[CheckerMeta] = []
+    seen_keys: set[str] = set()
 
     for _, module_name, _ in pkgutil.iter_modules([str(package_dir)]):
         module = importlib.import_module(f"sf_audit.checkers.{module_name}")
@@ -39,7 +44,9 @@ def discover() -> list[CheckerMeta]:
                 and issubclass(obj, BaseChecker)
                 and obj is not BaseChecker
                 and obj.category_key
+                and obj.category_key not in seen_keys
             ):
+                seen_keys.add(obj.category_key)
                 metas.append(
                     CheckerMeta(
                         category_key=obj.category_key,

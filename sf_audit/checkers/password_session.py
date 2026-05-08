@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from sf_audit.base import BaseChecker, Finding
@@ -88,7 +89,7 @@ class PasswordSessionChecker(BaseChecker):
         self._check_password_policy(root, ns)
         self._check_session_settings(root, ns)
 
-    def _check_password_policy(self, root, ns: str) -> None:
+    def _check_password_policy(self, root: ET.Element, ns: str) -> None:
         pw = root.find(f".//{self._tag(ns, 'passwordPolicies')}")
         if pw is None:
             return
@@ -138,7 +139,7 @@ class PasswordSessionChecker(BaseChecker):
                 details=issues,
             )
 
-    def _check_session_settings(self, root, ns: str) -> None:
+    def _check_session_settings(self, root: ET.Element, ns: str) -> None:
         sess = root.find(f".//{self._tag(ns, 'sessionSettings')}")
         if sess is None:
             return

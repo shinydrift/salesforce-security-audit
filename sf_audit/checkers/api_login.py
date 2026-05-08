@@ -101,12 +101,13 @@ class ApiLoginChecker(BaseChecker):
             )
 
     def _check_api_volume(self) -> None:
+        # sf CLI always returns aggregate COUNT() results as "expr0" regardless of alias
         api_logins = self._sf_query(
-            "SELECT User.Username, COUNT(Id) cnt FROM LoginHistory "
+            "SELECT User.Username, COUNT(Id) FROM LoginHistory "
             "WHERE LoginType='API' AND LoginTime = LAST_N_DAYS:7 "
             "GROUP BY User.Username ORDER BY COUNT(Id) DESC LIMIT 20"
         )
-        heavy = [l for l in api_logins if (l.get("cnt") or l.get("expr0") or 0) > 5000]
+        heavy = [l for l in api_logins if (l.get("expr0") or 0) > 5000]
         if heavy:
             self._add(
                 category=self.category_key,
@@ -121,8 +122,7 @@ class ApiLoginChecker(BaseChecker):
                     "users with minimal permissions."
                 ),
                 details=[
-                    f"{l.get('User', {}).get('Username', '?')}: "
-                    f"{l.get('cnt') or l.get('expr0')} API calls"
+                    f"{l.get('User', {}).get('Username', '?')}: {l.get('expr0')} API calls"
                     for l in heavy
                 ],
             )
@@ -136,8 +136,9 @@ class ApiLoginChecker(BaseChecker):
         total = self._sf_query(
             "SELECT COUNT() FROM User WHERE IsActive=true AND UserType='Standard'"
         )
-        mfa_count = (mfa[0].get("expr0") or mfa[0].get("count") or 0) if mfa else 0
-        total_count = (total[0].get("expr0") or total[0].get("count") or 0) if total else 0
+        # sf CLI returns COUNT() aggregate results as "expr0"
+        mfa_count = mfa[0].get("expr0", 0) if mfa else 0
+        total_count = total[0].get("expr0", 0) if total else 0
 
         if total_count > 0 and mfa_count < total_count:
             uncovered = total_count - mfa_count

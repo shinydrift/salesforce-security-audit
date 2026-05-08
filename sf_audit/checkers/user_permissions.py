@@ -44,8 +44,8 @@ class UserPermissionsChecker(BaseChecker):
             if not dangerous:
                 continue
             assignments = self._sf_query(
-                f"SELECT Assignee.Username FROM PermissionSetAssignment "
-                f"WHERE PermissionSetId='{ps.get('Id')}' LIMIT 50"
+                "SELECT Assignee.Username FROM PermissionSetAssignment "
+                f"WHERE PermissionSetId='{self._safe_sf_id(ps.get('Id'))}' LIMIT 50"
             )
             assignees = [a.get("Assignee", {}).get("Username", "?") for a in assignments]
             self._add(

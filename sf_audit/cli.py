@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import json
+import subprocess
 import sys
 from pathlib import Path
 from typing import Optional
@@ -10,6 +12,22 @@ from typing import Optional
 from sf_audit import report as html_report
 from sf_audit.base import Finding, SEVERITY_ORDER
 from sf_audit.checkers import discover
+
+
+def _fetch_org_info(org_alias: str) -> dict:
+    """Query the Organization object for the org's display name."""
+    cmd = [
+        "sf", "data", "query",
+        "--query", "SELECT Id, Name FROM Organization",
+        "--json", "--target-org", org_alias,
+    ]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        data = json.loads(r.stdout or "{}")
+        records = data.get("result", {}).get("records", [])
+        return records[0] if records else {}
+    except Exception:
+        return {}
 
 
 def run(
@@ -25,15 +43,27 @@ def run(
         metadata_dir: Path to retrieved metadata XML for offline mode.
         output_path:  Destination for the HTML report.
         categories:   Optional allowlist of category_key values to run.
-                      Runs all checkers when None.
+                      Raises SystemExit on unknown category keys.
     Returns:
         Combined list of findings from every checker that ran.
     """
-    metas = discover()
-    if categories:
-        metas = [m for m in metas if m.category_key in categories]
+    all_metas = discover()
 
-    org_info: dict = {}
+    if categories:
+        known = {m.category_key for m in all_metas}
+        unknown = [c for c in categories if c not in known]
+        if unknown:
+            sys.exit(
+                f"Error: unknown category key(s): {', '.join(unknown)}\n"
+                f"Run --list-categories to see valid options."
+            )
+        metas = [m for m in all_metas if m.category_key in categories]
+    else:
+        metas = all_metas
+
+    # Fetch org name up front so it's available regardless of which checkers run
+    org_info: dict = _fetch_org_info(org_alias) if org_alias else {}
+
     all_findings: list[Finding] = []
 
     for meta in metas:
@@ -41,9 +71,18 @@ def run(
         checker = meta.cls(org_alias=org_alias, metadata_dir=metadata_dir)
         findings = checker.run()
         all_findings.extend(findings)
-        # Capture org name from the first checker that retrieves it
-        if not org_info and hasattr(checker, "org_info") and checker.org_info:
-            org_info = checker.org_info
+        # Surface any SF CLI query failures as info findings
+        for failed_soql in checker.query_failures:
+            all_findings.append(Finding(
+                category=meta.category_key,
+                severity="info",
+                title=f"Query failed during {meta.category_name} audit",
+                description=(
+                    "A SOQL query did not complete — results for this category may be incomplete."
+                ),
+                remediation="Check sf CLI authentication and org connectivity.",
+                details=[f"Failed query: {failed_soql}"],
+            ))
 
     html_report.generate(all_findings, metas, org_info, output_path)
     return all_findings

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -20,6 +21,11 @@ SEVERITY_ORDER: dict[str, int] = {
     "low": 3,
     "info": 4,
 }
+
+_VALID_SEVERITIES: frozenset[str] = frozenset(SEVERITY_ORDER)
+
+# Salesforce IDs are 15 or 18 alphanumeric characters
+_SF_ID_RE = re.compile(r"^[a-zA-Z0-9]{15,18}$")
 
 # ── Shared constants ──────────────────────────────────────────────────────────
 
@@ -70,6 +76,13 @@ class Finding:
     remediation: str = ""
     details: list[str] = field(default_factory=list)
 
+    def __post_init__(self) -> None:
+        if self.severity not in _VALID_SEVERITIES:
+            raise ValueError(
+                f"Invalid severity {self.severity!r}. "
+                f"Must be one of: {sorted(_VALID_SEVERITIES)}"
+            )
+
     def as_dict(self) -> dict:
         return {
             "category": self.category,
@@ -112,6 +125,7 @@ class BaseChecker(ABC):
         self.org_alias = org_alias
         self.metadata_dir = metadata_dir
         self.findings: list[Finding] = []
+        self.query_failures: list[str] = []  # tracks failed _sf_query calls
 
     # ── Convenience ───────────────────────────────────────────────────────────
 
@@ -124,7 +138,12 @@ class BaseChecker(ABC):
     # ── SF CLI helpers ─────────────────────────────────────────────────────────
 
     def _sf_query(self, soql: str, tooling: bool = False) -> list[dict]:
-        """Run a SOQL query via ``sf data query`` and return records."""
+        """Run a SOQL query via ``sf data query`` and return records.
+
+        On failure, records the error in ``self.query_failures`` and returns [].
+        Callers receive an empty list regardless of whether the query failed or
+        simply matched no records — check ``query_failures`` to distinguish.
+        """
         cmd = ["sf", "data", "query", "--query", soql, "--json"]
         if tooling:
             cmd.append("--use-tooling-api")
@@ -133,15 +152,32 @@ class BaseChecker(ABC):
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
             data = json.loads(r.stdout or "{}")
+            # sf CLI embeds errors inside the JSON payload
+            if data.get("status", 0) != 0:
+                msg = data.get("message") or data.get("name") or "unknown error"
+                raise RuntimeError(f"sf CLI error: {msg}")
             return data.get("result", {}).get("records", [])
         except Exception as exc:
-            self._warn(f"Query failed ({exc}): {soql[:80]}")
+            short_soql = soql[:100]
+            self._warn(f"Query failed ({exc}): {short_soql}")
+            self.query_failures.append(short_soql)
             return []
+
+    def _safe_sf_id(self, value: Optional[str]) -> str:
+        """Validate *value* looks like a Salesforce ID before embedding in SOQL."""
+        if not value or not _SF_ID_RE.match(value):
+            raise ValueError(f"Unexpected Salesforce ID format: {value!r}")
+        return value
 
     # ── Metadata XML helpers ───────────────────────────────────────────────────
 
     def _metadata_files(self, subdir: str, ext: str) -> list[Path]:
-        """Return all metadata files matching *subdir* / *.ext* under metadata_dir."""
+        """Return deduplicated metadata files matching *subdir*/*ext* under metadata_dir.
+
+        Checks multiple candidate layouts (flat, force-app/main/default, main/default)
+        and deduplicates by resolved path so overlapping layouts don't produce
+        duplicate findings when the user supplies a parent directory.
+        """
         if not self.metadata_dir:
             return []
         candidates = [
@@ -149,10 +185,15 @@ class BaseChecker(ABC):
             self.metadata_dir / "force-app" / "main" / "default" / subdir,
             self.metadata_dir / "main" / "default" / subdir,
         ]
+        seen: set[Path] = set()
         files: list[Path] = []
         for d in candidates:
             if d.is_dir():
-                files.extend(d.glob(f"*{ext}"))
+                for f in d.glob(f"*{ext}"):
+                    resolved = f.resolve()
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        files.append(f)
         return files
 
     @staticmethod
