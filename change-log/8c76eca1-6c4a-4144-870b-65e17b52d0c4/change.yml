@@ -1,0 +1,5 @@
+branch: feature/8c76eca1-6c4a-4144-870b-65e17b52d0c4
+source_branch: master
+components:
+  - type: ApexPage
+    name: MyProfilePage
